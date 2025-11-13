@@ -9,7 +9,14 @@ const axios = require('axios');
 const cors = require('cors');
 const { Pool } = require('pg');
 const defaultIndicators = ["input 1", "input 2", "input 3", "input 4"];
+const admin = require('firebase-admin');
+const serviceAccount = require('./serviceAccountKey.json');
+const bodyParser = require('body-parser');
+app.use(bodyParser.json());
 
+admin.initializeApp({
+  credential: admin.credential.cert(serviceAccount)
+});
 app.use(cors());
 // Use CORS middleware
 
@@ -18,35 +25,7 @@ app.get('/', (req, res) => {
   res.send('Hello, World!');
 });
 
-// Middleware to parse JSON request bodies
-app.use(express.json());
-app.use(express.urlencoded({ extended: true })); // Parses URL-encoded bodies
-
-// Store the broker status
-let brokerStatus = false;
-
-// MQTT Client setup
-const mqtt = require("mqtt");
-
-const client = mqtt.connect({
-  host: process.env.MQTT_HOST || '3.227.99.254', // Default broker host if not set in .env
-  port: process.env.MQTT_PORT || 1883, // Default port if not set in .env
-  // You can add other configurations like username, password, etc. if needed
-});
-
-// MQTT connection handling
-client.on("connect", function () {
-  client.subscribe("#", { qos: 2 }, function (err) {  // Subscribe to all topics
-    if (!err) {
-      console.log("Connected to MQTT broker");
-      brokerStatus = true;
-    } else {
-      console.log("Failed to connect to broker", err);
-      brokerStatus = false;
-    }
-  });
-});
-
+// Postgres Client setup
 const pool = new Pool({
   host: process.env.PG_HOST,
   port: process.env.PG_PORT,
@@ -63,6 +42,37 @@ pool.connect((err) => {
   }
 });
 
+// Middleware to parse JSON request bodies
+app.use(express.json());
+app.use(express.urlencoded({ extended: true })); // Parses URL-encoded bodies
+
+// Store the broker status
+let brokerStatus = false;
+
+// MQTT Client setup
+const mqtt = require("mqtt");
+
+const client = mqtt.connect({
+  host: process.env.MQTT_HOST || '3.227.99.254',
+  port: process.env.MQTT_PORT || 1883,
+
+});
+
+// MQTT connection handling
+client.on("connect", function () {
+  client.subscribe("#", { qos: 2 }, function (err) {  // Subscribe to all topics
+    if (!err) {
+      console.log("Connected to MQTT broker");
+      brokerStatus = true;
+    } else {
+      console.log("Failed to connect to broker", err);
+      brokerStatus = false;
+    }
+  });
+});
+
+
+
 let clientStatus = {};
 // WebSocket connection handling
 io.on("connection", (socket) => {
@@ -74,10 +84,76 @@ io.on("connection", (socket) => {
   });
 });
 
+// Save FCM Token
+app.post('/api/save-token', async (req, res) => {
+  const { token } = req.body;
+  console.log(token);
+  if (!token) return res.status(400).send('Token is required');
+
+  try {
+    await pool.query('INSERT INTO mobile_devices (token) VALUES ($1) ON CONFLICT (token) DO NOTHING', [token]);
+    res.status(200).send('Token saved successfully');
+  } catch (error) {
+    console.error('🔥 Database error:', error);
+    res.status(500).send('Internal server error');
+  }
+});
+
+
+const sendNotificationToAll = async (title, message) => {
+  try {
+    const { rows } = await pool.query('SELECT token FROM mobile_devices');
+    const tokens = rows.map(row => row.token);
+
+    if (tokens.length === 0) {
+      console.log('⚠️ No tokens found. Skipping notification.');
+      return;
+    }
+
+    const payload = {
+      notification: { title, body: message },
+      tokens: tokens, // Corrected: Must be inside payload
+    };
+
+    // Use sendEachForMulticast instead of sendMulticast
+    const response = await admin.messaging().sendEachForMulticast(payload);
+
+    console.log('✅ Notifications sent successfully:', response);
+  } catch (error) {
+    console.error('❌ Error sending notifications:', error);
+  }
+};
+
+
+
 // MQTT message handling
 client.on("message", function (topic, message) {
   // Convert the message from Buffer to string and replace single quotes with double quotes
   message = message.toString().replace(/'/g, '"');
+
+  if (topic === "sensor/voltage") {
+    console.log("Voltage:", message);
+    io.emit("voltage", message);
+
+     // Parse the message and save it to the database
+    const data = JSON.parse(message);
+    const query = "INSERT INTO voltage_data_bivicom (serial, voltage) VALUES ($1, $2)";
+    const values = [data.serial, data.voltage];
+
+    pool.query(query, values, (err, res) => {
+      if (err) {
+        console.error("Error saving voltage data:", err);
+      } else {
+        console.log("Voltage data saved successfully");
+      }
+    });
+
+  }
+
+  if (topic === "modbus/gsm_signal") {
+    console.log("signal:", message);
+    io.emit("signal", message);
+  }
 
   if (topic === "messages/init") {
     try {
@@ -88,9 +164,9 @@ client.on("message", function (topic, message) {
       const serialNumber = `${dec_to_hex_to_ascii(messageBody.sn1)}${dec_to_hex_to_ascii(messageBody.sn2)}${dec_to_hex_to_ascii(messageBody.sn3)}`;
       const body = `${dec_to_hex_to_ascii(messageBody.body1)}${dec_to_hex_to_ascii(messageBody.body2)}${dec_to_hex_to_ascii(messageBody.body3)}${dec_to_hex_to_ascii(messageBody.body4)}${dec_to_hex_to_ascii(messageBody.body5)}${dec_to_hex_to_ascii(messageBody.body6)}${dec_to_hex_to_ascii(messageBody.body7)}${dec_to_hex_to_ascii(messageBody.body8)}${dec_to_hex_to_ascii(messageBody.body9)}`;
 
+
       // Construct the final message body
       messageBody = { SerialNo: serialNumber, DeviceName: body, type: "INIT" };
-      console.log(messageBody)
 
       // Emit the message to the frontend via WebSocket (Socket.IO)
       io.emit("message", JSON.stringify(messageBody));
@@ -137,57 +213,73 @@ client.on("message", function (topic, message) {
   if (topic === "messages/alarm") {
     try {
       let messageBody = JSON.parse(message);
-      console.log(messageBody)
-
+      console.log(messageBody);
+  
       // Convert the SerialNo and DeviceName to the desired format
-      const serialNumber = messageBody.SerialNo
+      const serialNumber = messageBody.SerialNo;
       const body = `${dec_to_hex_to_ascii(messageBody.body1)}${dec_to_hex_to_ascii(messageBody.body2)}${dec_to_hex_to_ascii(messageBody.body3)}${dec_to_hex_to_ascii(messageBody.body4)}${dec_to_hex_to_ascii(messageBody.body5)}${dec_to_hex_to_ascii(messageBody.body6)}${dec_to_hex_to_ascii(messageBody.body7)}${dec_to_hex_to_ascii(messageBody.body8)}${dec_to_hex_to_ascii(messageBody.body9)}`;
-      const Input = messageBody.INPUT
-      const Value = messageBody.VALUE
-      const Time = messageBody.TIMESTAMP
-
-
-
+      const Input = messageBody.INPUT;
+      const Value = messageBody.VALUE;
+      const Time = messageBody.TIMESTAMP.split(':').slice(0, 3).join(':');
+  
       // Construct the final message body
       messageBody = { SerialNo: serialNumber, DeviceName: body, type: "INIT" };
-      console.log(messageBody)
-
-      // Set the type to "ALARM"
-
-
+  
       // Ensure the message has the necessary fields
       const formattedMessage = {
-        timestamp: Time, // assuming the timestamp is now
-        data: Input || "INPUT", // change this as needed
-        status: Value || "VALUE", // change this as needed
-        serialno: serialNumber || "SERIAL NUMBER"
+        timestamp: Time,
+        data: Input || "INPUT",
+        status: Value || "VALUE",
+        serialno: serialNumber || "SERIAL NUMBER",
       };
+  
       // Set the type to "ALARM"
       messageBody.type = "ALARM";
+      
       // Log the message for debugging
       console.log(topic, formattedMessage);
-
+  
       // Emit the processed alarm message to the frontend via WebSocket
       io.emit("alarm", JSON.stringify(formattedMessage));
-
-      // Send the alarm data to the frontend via API
+  
       // Make the API request inside an async function
       const sendData = async () => {
         try {
           const response = await axios.post('http://localhost:3000/api/alarm', formattedMessage);
           console.log('Alarm data sent to frontend via API:', response.data);
+
+
+
+          const deviceName = await pool.query(`SELECT name FROM serial_list WHERE serial_number = '${serialNumber}'`);
+          const device =  deviceName.rows[0].name;
+
+          const inputValue = await pool.query(`SELECT name FROM indicators WHERE serial_number = '${serialNumber}' ORDER BY id ASC`);
+
+          const inputMap = {
+            DI1 : inputValue.rows[0].name,
+            DI2 : inputValue.rows[1].name,
+            DI3 : inputValue.rows[2].name,
+            DI4 : inputValue.rows[3].name,
+          }
+          // Fetch user's FCM token from the database or frontend storage
+          const userFcmToken = "dU7lovVfRo2Xt269FYukfd:APA91bFnfXLifcyDZusCkq1EpQ1ItiQ6CbhAxKzMb1zTPu3Ior3qS8uXEcRPudifpI1GdxUn1WlHP_xtMgzIS8COlpmSiIBkPwl4OVE4DXazaql9_jJjoSE"; // Replace with actual token fetching logic
+
+          const stat = {
+            1 : "Alarm ON"  ,
+            0 : "Alarm OFF"
+          }
+          // Send FCM push notification
+          await sendNotificationToAll('🚨 Alarm Triggered!', `Field: ${device} | Alarm: ${inputMap[Input]} | Status: ${stat[Value]} | Time: ${Time}`);
         } catch (error) {
           console.error('Error sending alarm data via API:', error);
         }
       };
-
+  
       // Call the async function
       sendData();
-
     } catch (error) {
       console.error('Error processing alarm message:', error);
     }
-
   }
 
   app.get('/api/mqtt-data', (req, res) => {
@@ -220,6 +312,31 @@ app.post('/api/status', (req, res) => {
   res.json(req.body);
 });
 
+app.get("/api/voltage_history_bivicom", async (req, res) => {
+  const { serial, from, to } = req.query;
+
+  if (!serial || !from || !to) {
+    return res.status(400).json({ error: "Missing required query parameters" });
+  }
+
+  try {
+    const query = `
+      SELECT voltage, timestamp 
+      FROM voltage_data_bivicom 
+      WHERE serial = $1 AND timestamp BETWEEN $2 AND $3 
+      ORDER BY timestamp ASC
+    `;
+    const values = [serial, new Date(from), new Date(to)];
+    const result = await pool.query(query, values);
+
+    res.json({ voltageData: result.rows });
+  } catch (err) {
+    console.error("Error fetching historical data:", err);
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+
 app.get('/api/indicators/:serial_number', async (req, res) => {
   const { serial_number } = req.params;
 
@@ -243,69 +360,68 @@ app.put('/api/indicators/:id', async (req, res) => {
     const result = await pool.query(
       'UPDATE indicators SET name = $1 WHERE id = $2', [name, id]);
 
-    if (result.rowCount === 0) {
-      res.status(404).json({ error: 'Indicator not found for this serial number' });
-    } else {
-      res.json({ success: true, message: 'Indicator updated successfully' });
+      if (result.rowCount === 0) {
+        res.status(404).json({ error: 'Indicator not found for this serial number' });
+      } else {
+        res.json({ success: true, message: 'Indicator updated successfully' });
+      }
+    } catch (error) {
+      console.error('Error updating indicator:', error);
+      res.status(500).json({ error: 'Failed to update indicator' });
     }
-  } catch (error) {
-    console.error('Error updating indicator:', error);
-    res.status(500).json({ error: 'Failed to update indicator' });
-  }
-});
-
-app.get('/api/logs', async (req, res) => {
-  try {
-    const result = await pool.query('SELECT * FROM logs');
-    res.status(200).json(result.rows);
-  } catch (error) {
-    console.error('Error fetching logs:', error);
-    res.status(500).json({ error: 'Internal Server Error' });
-  }
-});
-
-// API endpoint to fetch names fand serial numbers
-app.get('/api/Serial_List', async (req, res) => {
-  try {
-    const result = await pool.query('SELECT name, serial_number FROM Serial_List');
-    res.json(result.rows);
-  } catch (error) {
-    console.error('Error fetching data:', error);
-    res.status(500).json({ error: 'Internal Server Error' });
-  }
-});
-
-app.post('/api/initialize', async (req, res) => {
-  const { serial_number } = req.body;
-
-  try {
-    // Check if the serial number already has indicators
-    const result = await pool.query(
-      'SELECT * FROM indicators WHERE serial_number = $1',
-      [serial_number]
-    );
-
-    if (result.rows.length === 0) {
-      // Serial number doesn't exist; insert default indicators
-      const insertPromises = defaultIndicators.map(name =>
-        pool.query(
-          'INSERT INTO indicators (name, serial_number) VALUES ($1, $2)',
-          [name, serial_number]
-        )
+  });
+  
+  app.get('/api/logs', async (req, res) => {
+    try {
+      const result = await pool.query('SELECT * FROM logs ORDER BY registered_at DESC');
+      res.status(200).json(result.rows);
+    } catch (error) {
+      console.error('Error fetching logs:', error);
+      res.status(500).json({ error: 'Internal Server Error' });
+    }
+  });
+  
+  // API endpoint to fetch names fand serial numbers
+  app.get('/api/Serial_List', async (req, res) => {
+    try {
+      const result = await pool.query('SELECT * FROM Serial_List');
+      res.json(result.rows);
+    } catch (error) {
+      console.error('Error fetching data:', error);
+      res.status(500).json({ error: 'Internal Server Error' });
+    }
+  });
+  
+  app.post('/api/initialize', async (req, res) => {
+    const { serial_number } = req.body;
+  
+    try {
+      // Check if the serial number already has indicators
+      const result = await pool.query(
+        'SELECT * FROM indicators WHERE serial_number = $1',
+        [serial_number]
       );
-
-      await Promise.all(insertPromises);
-
-      res.json({ success: true, message: 'Default indicators created' });
-    } else {
-      res.json({ success: true, message: 'Indicators already exist for this serial number' });
+  
+      if (result.rows.length === 0) {
+        // Serial number doesn't exist; insert default indicators
+        const insertPromises = defaultIndicators.map(name =>
+          pool.query(
+            'INSERT INTO indicators (name, serial_number) VALUES ($1, $2)',
+            [name, serial_number]
+          )
+        );
+  
+        await Promise.all(insertPromises);
+  
+        res.json({ success: true, message: 'Default indicators created' });
+      } else {
+        res.json({ success: true, message: 'Indicators already exist for this serial number' });
+      }
+    } catch (error) {
+      console.error('Error initializing indicators:', error);
+      res.status(500).json({ error: 'Failed to initialize indicators' });
     }
-  } catch (error) {
-    console.error('Error initializing indicators:', error);
-    res.status(500).json({ error: 'Failed to initialize indicators' });
-  }
-});
-
+  });
 //Endpoint for retrieving reverseindicator value from database
 app.get('/api/reverse-indicator/:serialNumber', async (req, res) => {
   const { serialNumber } = req.params;
@@ -388,17 +504,34 @@ app.post('/api/indicatoricons/update', async (req, res) => {
     res.status(500).send({ message: 'Error updating indicator color' });
   }
 });
+// PUT endpoint to update a serial name by ID
+app.put('/api/Serial_List/:id', async (req, res) => {
+  const { id } = req.params;
+  const { name } = req.body;
 
-
-
-// Server setup (listening on a given port)
-server.listen(3000, () => {
-  console.log("Server running on http://localhost:3000");
+  try {
+      const result = await pool.query(
+          'UPDATE serial_list SET name = $1 WHERE id = $2 RETURNING *',
+          [name, id]
+      );
+      if (result.rowCount === 0) {
+          return res.status(404).json({ error: 'Serial name not found' });
+      }
+      res.json(result.rows[0]);
+  } catch (error) {
+      console.error('Error updating serial name:', error);
+      res.status(500).json({ error: 'Internal server error' });
+  }
 });
+
 
 // Function to convert decimal values to hexadecimal and then to ASCII characters
 function dec_to_hex_to_ascii(str) {
   return Buffer.from(parseInt(str, 10).toString(16), 'hex').toString('ascii');
 }
 
+// Server setup (listening on a given port)
+server.listen(3000, () => {
+  console.log("Server running on http://localhost:3000");
+});
 
